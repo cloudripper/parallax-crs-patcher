@@ -1,0 +1,150 @@
+# ParallaxCRS patcher (bug-fixing): the oss-crs manifest.
+#
+# HOW CONFIGURATION WORKS
+#   Every knob is an environment variable. Three layers; the later one wins:
+#     1. the code's default (given for every knob below);
+#     2. this file's `additional_env` (the uncommented values below);
+#     3. the compose file's entry for this CRS:
+#          crs-parallax-patcher:
+#            additional_env:
+#              CRC_PATCH_CAP_USD: "30"
+#   Values are strings. Switches: "0" turns the feature off, anything else
+#   leaves it on. A commented line shows a knob's default; it is NOT set.
+#   See oss-crs/example-compose.yaml next to this file for a compose file.
+
+name: crs-parallax-patcher
+type:
+  - bug-fixing
+version: 1.0.0
+docker_registry: local
+
+# No prepare phase: the run image builds FROM the target's base-runner
+# (patcher.Dockerfile), so there is no shared base image to bake.
+
+target_build_phase:
+  # The target's own build: the harness that validates patches, and the
+  # source tree the agent edits.
+  # Knobs (set in the compose additional_env):
+  #   CRC_PRUNE_SRC: "1"                # submit `src` without objects, archives,
+  #                                     # shared libs and ELF files (curl: 9.4 GB
+  #                                     # -> 0.3 GB); the build tree, which the
+  #                                     # rebuild snapshot keeps, is untouched.
+  #                                     # "0" = submit everything.
+  - name: default-build
+    dockerfile: oss-crs/builder.Dockerfile
+    outputs:
+      - build
+      - src
+
+crs_run_phase:
+  patcher:
+    dockerfile: oss-crs/patcher.Dockerfile
+    additional_env:
+      # -------------------------------------------------------------------
+      # Strategy
+      # -------------------------------------------------------------------
+      # cc_fuzzer_crc: rounds of candidates, each validated by cc-fuzzer's
+      # check_patch through libCRS (PoV, build, tests, neighbours), then one
+      # submission. claude_code: a single-shot agent. The code
+      # default is claude_code, so keep this line.
+      CRS_AGENT: cc_fuzzer_crc
+
+      # -------------------------------------------------------------------
+      # Models and budget
+      # -------------------------------------------------------------------
+      ANTHROPIC_MODEL: zai-org/GLM-5.3
+      CLAUDE_CODE_SUBAGENT_MODEL: z-ai/glm-5.3-flash
+      ANTHROPIC_DEFAULT_OPUS_MODEL: zai-org/GLM-5.3
+      ANTHROPIC_DEFAULT_SONNET_MODEL: z-ai/glm-5.3-flash
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek/deepseek-v4.1-flash
+      ANTHROPIC_DEFAULT_FABLE_MODEL: qwen/qwen3.8-max
+      CLAUDE_CODE_EFFORT_LEVEL: high
+      CLAUDE_CODE_ALWAYS_ENABLE_EFFORT: "1"   # apply effort to non-Claude models
+      # Optional OAuth fallback. LiteLLM-mode wrappers clear it so Claude Code
+      # uses the framework-injected proxy instead.
+      CLAUDE_CODE_OAUTH_TOKEN: "${CLAUDE_CODE_OAUTH_TOKEN:-}"
+      # The Claude Code version is the Dockerfile ARG CLAUDE_CODE_CLI_VERSION,
+      # pinned to claude-code.contract.json; it is not a runtime env.
+      # CRC_PATCH_CAP_USD: "50"          # total model budget, USD (also capped
+      #                                  # by LiteLLM's max_budget when known)
+      # CRC_RESERVE: "0.12"              # share of the cap held back
+      # CRC_PATCH_ROUND_USD: "12"        # spend cap for one round, USD
+      # CRC_MAX_POLICY_REFUSALS: "3"     # usage-policy refusals in a row that
+      #                                  # end the rounds
+
+      # -------------------------------------------------------------------
+      # Rounds and time
+      # -------------------------------------------------------------------
+      # CRC_PATCH_ROUNDS: "6"            # most rounds that do work
+      # CRC_PATCH_ROUND_TIMEOUT_S: "2700"  # per round, s; a round gets at most
+      #                                  # (time left - the validate reserve),
+      #                                  # and none starts if that is < 600 s
+      # CRC_PATCH_DEADLINE_S: "6600"     # planning deadline from container
+      #                                  # start, s; set it below the run's
+      #                                  # timeout (6600 leaves 10 min of 7200)
+      # CRC_PATCH_VALIDATE_RESERVE_S: "1200"  # kept back to validate candidates
+      # AGENT_TIMEOUT: "0"               # only with CRS_AGENT=claude_code
+
+      # -------------------------------------------------------------------
+      # Validation and selection
+      # -------------------------------------------------------------------
+      # CRC_PATCH_TIMEOUT_S: "1800"      # check_patch time limit, s
+      # CRC_NEIGHBOUR_MAX_OFFSETS: "24"  # byte offsets the neighbours gate
+      #                                  # mutates (2 mutations each, one
+      #                                  # run-pov per mutation)
+      # CRC_PATCH_FALLBACK: "1"          # with no candidate that fixes all,
+      #                                  # submit one that passes PoV, build and
+      #                                  # tests and failed only the neighbours
+      #                                  # gate; "0" = submit nothing
+      # CRC_PATCH_SOURCE_FRAMES: "2"     # crash frames shown with source
+      #                                  # excerpts in the prompt
+
+      # -------------------------------------------------------------------
+      # Agent harness
+      # -------------------------------------------------------------------
+      # crc-patch-validate builds or replays the target and can outlast
+      # Claude Code's 2-minute default Bash timeout.
+      BASH_DEFAULT_TIMEOUT_MS: "600000"
+      BASH_MAX_TIMEOUT_MS: "1800000"
+      # CRC_STREAM_FIX: "1"             # repair LiteLLM's repeated stream events
+      #                                  # (a loopback proxy in front of the LLM
+      #                                  # URL); Claude Code 2.1.285 otherwise
+      #                                  # reports "response stream was
+      #                                  # malformed". "0" = connect directly
+      # CRC_PROTECTED_DIRS: ""           # extra dirs no agent may write
+      #                                  # (/patches and /artifacts/povs always)
+      # The duplicate-call guard is always installed; the behaviour governor
+      # is finder-only (reading and editing is the patcher's job).
+      # Set by the CRS if unset (override here):
+      # CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS: "6000"   # CLI default 25000
+      # CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "50"             # compact near 90k
+      # CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+
+      # -------------------------------------------------------------------
+      # Paths (wiring; change only together with the mounts)
+      # -------------------------------------------------------------------
+      # CRC_PATCH_CANDIDATES: /work/patch-candidates   CRC_PATCHES: /patches
+      # CRC_STATE_ROOT: /work/cc-fuzzer   CRC_RESPONSES: /work/crc-responses
+      # CRC_OUT: /out                     CRC_LIBCRS: libCRS
+
+supported_target:
+  mode:
+    - full
+    - delta
+  language:  # language-agnostic: the agent edits source, the builder sidecar compiles
+    - c
+    - c++
+    - jvm
+  # undefined: patches for UBSan CPVs validate the same way (libCRS run-pov
+  # reads a UBSan report as a crash).
+  sanitizer:
+    - address
+    - undefined
+  architecture:
+    - x86_64
+
+required_llms:
+- zai-org/GLM-5.3
+- z-ai/glm-5.3-flash
+- deepseek/deepseek-v4.1-flash
+- qwen/qwen3.8-max

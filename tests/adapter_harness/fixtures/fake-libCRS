@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""A stand-in for libCRS: run-pov, apply-patch-build and apply-patch-test
+against local gcc builds of $FAKE_SRC (target.c + driver.c), with the
+response-directory contract the real one has."""
+import hashlib, os, subprocess, sys
+from pathlib import Path
+
+SRC = Path(os.environ["FAKE_SRC"])
+BUILDS = Path(os.environ["FAKE_BUILDS"])
+
+
+WRAPPER = """#!/bin/bash
+# gcc's ASan prints file:line; clang's (OSS-Fuzz) prints file:line:column,
+# which is what cc-fuzzer's frame parser expects. Add a column.
+out=$("$(dirname "$0")/.%s.real" "$@" 2>&1); rc=$?
+printf '%%s\\n' "$out" | sed -E 's#(\\.[ch]:[0-9]+)$#\\1:1#' >&2
+exit $rc
+"""
+
+
+def compile_to(src_dir, out):
+    """Build out (a wrapper) and .<name>.real (the ASan binary) beside it."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    real = out.parent / f".{out.name}.real"
+    cc = os.environ.get("FAKE_CC", "gcc")
+    p = subprocess.run([cc, "-g", "-O0", "-fsanitize=address", str(src_dir / "target.c"),
+                        str(src_dir / "driver.c"), "-o", str(real)],
+                       capture_output=True, text=True)
+    if p.returncode == 0:
+        out.write_text(WRAPPER % out.name)
+        out.chmod(0o755)
+    return p
+
+
+def write(d, rc, out="", err="", **extra):
+    d = Path(d); d.mkdir(parents=True, exist_ok=True)
+    (d / "retcode").write_text(str(rc))
+    (d / "stdout.log").write_text(out)
+    (d / "stderr.log").write_text(err)
+    for k, v in extra.items():
+        (d / k).write_text(v)
+
+
+cmd = sys.argv[1]
+if cmd == "run-pov":
+    pov, d = sys.argv[2], sys.argv[3]
+    args = sys.argv[4:]
+    harness = args[args.index("--harness") + 1]
+    rid = args[args.index("--rebuild-id") + 1] if "--rebuild-id" in args else "base"
+    binary = BUILDS / rid / harness
+    if rid == "base" and not binary.exists():
+        compile_to(SRC, binary)
+    p = subprocess.run([str(binary), pov], capture_output=True, text=True)
+    write(d, 0 if p.returncode == 0 else 1, p.stdout, p.stderr)
+elif cmd == "apply-patch-build":
+    # Build in place, as the real sidecar does under /src, so the patched
+    # binary's frames name the same paths as the base build's (stack hashes
+    # include them); the source is restored afterwards.
+    import fcntl
+    patch, d = sys.argv[2], sys.argv[3]
+    rid = hashlib.sha256(Path(patch).read_bytes()).hexdigest()[:16]
+    with open(BUILDS.parent / ".fake-libcrs.lock", "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        saved = {f.name: f.read_bytes() for f in SRC.iterdir() if f.is_file()}
+        try:
+            a = subprocess.run(["patch", "-p1", "-i", str(Path(patch).resolve())], cwd=SRC,
+                               capture_output=True, text=True)
+            if a.returncode != 0:
+                write(d, 1, a.stdout, a.stderr); sys.exit(0)
+            c = compile_to(SRC, BUILDS / rid / os.environ.get("FAKE_HARNESS", "h"))
+            if c.returncode != 0:
+                write(d, 1, c.stdout, c.stderr); sys.exit(0)
+        finally:
+            for f in SRC.iterdir():
+                if f.is_file() and f.name not in saved:
+                    f.unlink()
+            for name, data in saved.items():
+                (SRC / name).write_bytes(data)
+    write(d, 0, "built\n", "", rebuild_id=rid)
+elif cmd == "apply-patch-test":
+    write(sys.argv[3], 0, "no test script; skipping\n", "")
+else:
+    sys.exit(f"fake libCRS: unsupported {cmd}")

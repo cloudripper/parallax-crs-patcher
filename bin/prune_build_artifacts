@@ -1,0 +1,68 @@
+#!/bin/bash
+#
+# prune_build_artifacts DIR...            delete build artifacts in place
+# prune_build_artifacts --copy SRC DST    copy SRC to DST without them
+#
+# Build artifacts: objects, archives, shared libraries and any ELF file.
+# Sources, scripts and generated text (config.h, Makefiles) stay, so the
+# agents still read the post-compiled tree; .git stays.
+#
+# Unpruned, curl's `src` output is 9.4 GB and the coverage build's source
+# copy 15.5 GB, almost all of it ~400 statically linked OpenSSL test
+# executables; the run phase downloads `src` and `git add`s it (~76 GB of
+# disk in all). Nothing reads these binaries from the copies: the harnesses
+# run from the `build` output.
+# `--copy` leaves the build tree itself whole: oss-crs commits the builder
+# container as the snapshot that incremental rebuilds start from (the
+# patcher's patch builds), and those need the objects.
+#   CRC_PRUNE_SRC=0   keep everything (with --copy: a plain copy)
+#
+# The ParallaxCRS finder ships the same script
+# (github.com/cloudripper/parallax-crs, crs/crs-finder-parallax/builder/).
+#
+is_artifact() {   # $1: a regular file
+  case "$1" in
+    *.o|*.a|*.lo|*.la|*.so|*.so.[0-9]*|*.obj|*.gcno|*.gcda) return 0 ;;
+  esac
+  [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt 4096 ] || return 1
+  # od, not head: a command substitution warns on every NUL byte it drops
+  [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = 7f454c46 ]
+}
+
+if [ "${1:-}" = --copy ]; then
+  src=${2:?--copy SRC DST}; dst=${3:?--copy SRC DST}
+  mkdir -p "$dst"
+  if [ "${CRC_PRUNE_SRC:-1}" = 0 ]; then
+    cp -a "$src/." "$dst/"
+    exit $?
+  fi
+  elf=$(mktemp)
+  # ELF files with no artifact-like name, as exact member names ("./a/b"), one
+  # per line: GNU tar 1.35 reads only the first entry of a NUL-separated -X list
+  (cd "$src" && find . -name .git -prune -o -type f -size +4k -print0) |
+    while IFS= read -r -d '' f; do
+      case "$f" in *.o|*.a|*.lo|*.la|*.so|*.so.[0-9]*|*.obj|*.gcno|*.gcda) continue ;; esac
+      [ "$(od -An -tx1 -N4 "$src/$f" 2>/dev/null | tr -d ' \n')" = 7f454c46 ] && printf '%s\n' "$f"
+    done > "$elf"
+  tar -C "$src" -c -f - --no-wildcards -X "$elf" --wildcards \
+      --exclude='*.o' --exclude='*.a' --exclude='*.lo' --exclude='*.la' --exclude='*.so' \
+      --exclude='*.so.[0-9]*' --exclude='*.obj' --exclude='*.gcno' --exclude='*.gcda' . |
+    tar -C "$dst" -x -f -
+  rc=${PIPESTATUS[0]}
+  rm -f "$elf"
+  echo "prune_build_artifacts: $src $(du -sk "$src" 2>/dev/null | cut -f1) KB -> $dst $(du -sk "$dst" 2>/dev/null | cut -f1) KB" >&2
+  exit $rc
+fi
+
+[ "${CRC_PRUNE_SRC:-1}" = 0 ] && exit 0
+for d in "$@"; do
+  [ -d "$d" ] || continue
+  before=$(du -sk "$d" 2>/dev/null | cut -f1)
+  find "$d" -name .git -prune -o -type f -print0 |
+    while IFS= read -r -d '' f; do
+      is_artifact "$f" && rm -f "$f"
+    done
+  after=$(du -sk "$d" 2>/dev/null | cut -f1)
+  echo "prune_build_artifacts: $d ${before:-?} KB -> ${after:-?} KB" >&2
+done
+exit 0

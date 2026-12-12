@@ -1,0 +1,43 @@
+# An example OSS-CRS compose file for the ParallaxCRS patcher.
+#
+# The patcher fixes the PoVs, bug candidates or diff it is given at start:
+#   oss-crs run ... --pov <file> | --pov-dir <dir> | --bug-candidate <file> | --diff <file>
+# To fix what the ParallaxCRS finder found, run the finder first, then pass
+# its run with `oss-crs run --forward-artifacts <finder-run-id>`.
+#
+# LLM access, one of:
+#   - LiteLLM (internal or external): uncomment llm_config below.
+#   - Claude Code OAuth: leave llm_config unset and export
+#     CLAUDE_CODE_OAUTH_TOKEN on the host (`claude setup-token`); oss-crs/crs.yaml
+#     passes it through.
+# The builder sidecar is injected by the framework.
+
+run_env: local
+docker_registry: local
+
+oss_crs_infra:
+  cpuset: "0-1"
+  memory: "8G"
+
+# llm_config:
+#   litellm:
+#     mode: external
+#     external:
+#       url_env: EXTERNAL_LITELLM_API_BASE
+#       key_env: EXTERNAL_LITELLM_API_KEY
+
+crs-parallax-patcher:
+  source:
+    local_path: /path/to/parallax-crs-patcher    # UPDATE: this repository
+    # or let OSS-CRS clone it:
+    # url: https://github.com/cloudripper/parallax-crs-patcher.git
+    # ref: main
+  cpuset: "2-7"                                  # UPDATE: available CPU cores
+  memory: "16G"                                  # UPDATE: available memory
+  llm_budget: 10                                 # LLM budget in USD (LiteLLM mode)
+  additional_env:
+    # Override any knob oss-crs/crs.yaml documents. The Claude Code version is
+    # the Dockerfile build ARG CLAUDE_CODE_CLI_VERSION, not a runtime env.
+    ANTHROPIC_MODEL: claude-opus-4-8
+    # CRS_AGENT: cc_fuzzer_crc                   # the manifest's strategy; claude_code
+    #                                            # runs the single-shot agent instead

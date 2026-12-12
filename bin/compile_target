@@ -1,0 +1,28 @@
+#!/bin/bash
+set -e
+
+log() {
+    echo "[compile_target] $*"
+}
+
+log "Compiling target project..."
+
+# Standard oss-fuzz compile
+compile
+
+# Submit build outputs
+libCRS submit-build-output "$OUT" build
+# The source tree the patcher edits and diffs, submitted without its build
+# artifacts (curl: ~9.4 GB of test binaries, which the run phase would
+# download and `git add`). $SRC itself stays whole: oss-crs commits this
+# container as the snapshot the patch rebuilds start from.
+stage=$(mktemp -d)
+if prune_build_artifacts --copy "$SRC" "$stage"; then
+  libCRS submit-build-output "$stage" src
+else
+  log "prune failed; src submitted as is"
+  libCRS submit-build-output "$SRC" src
+fi
+rm -rf "$stage"
+
+log "Build completed successfully."
